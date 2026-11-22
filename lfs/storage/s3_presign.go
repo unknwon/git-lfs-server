@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -27,17 +26,6 @@ const presignURLTTL = 60 * time.Second
 
 // uploadsPrefix is the key prefix of upload locations.
 const uploadsPrefix = "uploads/"
-
-const (
-	// maxCopyObjectSize is the largest object that a single CopyObject request
-	// can copy. Larger objects are copied in parts.
-	maxCopyObjectSize = 5 << 30
-	// copyPartSize is the size of each part of a multipart copy. All parts but
-	// the last have the same size, which Cloudflare R2 requires.
-	copyPartSize = 512 << 20
-	// copyPartConcurrency is the number of parts copied at the same time.
-	copyPartConcurrency = 8
-)
 
 var _ Presigner = (*S3PresignBackend)(nil)
 
@@ -214,9 +202,10 @@ func (b *S3PresignBackend) Delete(ctx context.Context, uri string) error {
 	return nil
 }
 
-// Copy copies the object with CopyObject, or in parts with UploadPartCopy when
-// it is larger than what CopyObject supports.
-func (b *S3PresignBackend) Copy(ctx context.Context, srcURI, dstURI string, size int64) error {
+// Copy copies the object with CopyObject, which supports objects up to 5 GiB.
+// That covers every upload location, because a presigned PUT is a single-part
+// upload, which S3 and Cloudflare R2 limit to 5 GiB.
+func (b *S3PresignBackend) Copy(ctx context.Context, srcURI, dstURI string) error {
 	srcKey, err := b.keyFromURI(srcURI)
 	if err != nil {
 		return err
@@ -225,106 +214,26 @@ func (b *S3PresignBackend) Copy(ctx context.Context, srcURI, dstURI string, size
 	if err != nil {
 		return err
 	}
-	// Keys are made of hex digits, UUIDs, and slashes, which need no escaping.
-	copySource := b.bucket + "/" + srcKey
-	if size <= maxCopyObjectSize {
-		if _, err := b.client.CopyObject(ctx, &s3.CopyObjectInput{
-			Bucket:     aws.String(b.bucket),
-			Key:        aws.String(dstKey),
-			CopySource: aws.String(copySource),
-		}); err != nil {
-			return errors.Wrapf(err, "copy object %q to %q", srcKey, dstKey)
-		}
-		return nil
-	}
-	if err := b.copyMultipart(ctx, copySource, dstKey, size); err != nil {
-		return errors.Wrapf(err, "copy object %q to %q in parts", srcKey, dstKey)
-	}
-	return nil
-}
-
-func (b *S3PresignBackend) copyMultipart(ctx context.Context, copySource, dstKey string, size int64) error {
-	created, err := b.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+	if _, err := b.client.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(dstKey),
-	})
-	if err != nil {
-		return errors.Wrap(err, "create multipart upload")
-	}
-	abort := func(cause error) error {
-		// Abort even when ctx is canceled, so the parts copied so far do not
-		// linger in the storage.
-		if _, err := b.client.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{
-			Bucket:   aws.String(b.bucket),
-			Key:      aws.String(dstKey),
-			UploadId: created.UploadId,
-		}); err != nil {
-			return errors.WithSecondaryError(cause, errors.Wrap(err, "abort multipart upload"))
-		}
-		return cause
-	}
-
-	ranges := copyPartRanges(size, copyPartSize)
-	parts := make([]s3types.CompletedPart, len(ranges))
-	partsCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	slots := make(chan struct{}, copyPartConcurrency)
-	var wg sync.WaitGroup
-	for i, byteRange := range ranges {
-		partNumber := aws.Int32(int32(i + 1))
-		wg.Go(func() {
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			case <-partsCtx.Done():
-				return
-			}
-			out, err := b.client.UploadPartCopy(partsCtx, &s3.UploadPartCopyInput{
-				Bucket:          aws.String(b.bucket),
-				Key:             aws.String(dstKey),
-				UploadId:        created.UploadId,
-				PartNumber:      partNumber,
-				CopySource:      aws.String(copySource),
-				CopySourceRange: aws.String(byteRange),
-			})
-			if err != nil {
-				cancel(errors.Wrapf(err, "copy part %d", *partNumber))
-				return
-			}
-			parts[i] = s3types.CompletedPart{ETag: out.CopyPartResult.ETag, PartNumber: partNumber}
-		})
-	}
-	wg.Wait()
-	if err := context.Cause(partsCtx); err != nil {
-		return abort(err)
-	}
-
-	if _, err := b.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-		Bucket:          aws.String(b.bucket),
-		Key:             aws.String(dstKey),
-		UploadId:        created.UploadId,
-		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts},
+		// Keys are made of hex digits, UUIDs, and slashes, which need no
+		// escaping.
+		CopySource: aws.String(b.bucket + "/" + srcKey),
 	}); err != nil {
-		return abort(errors.Wrap(err, "complete multipart upload"))
+		return errors.Wrapf(err, "copy object %q to %q", srcKey, dstKey)
 	}
 	return nil
-}
-
-// copyPartRanges splits size bytes into consecutive HTTP byte ranges of
-// partSize bytes, except the last which holds the remainder.
-func copyPartRanges(size, partSize int64) []string {
-	ranges := make([]string, 0, (size+partSize-1)/partSize)
-	for start := int64(0); start < size; start += partSize {
-		end := min(start+partSize, size) - 1
-		ranges = append(ranges, "bytes="+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10))
-	}
-	return ranges
 }
 
 // DeleteUploads deletes the objects under the uploads/ prefix that were last
-// modified before the cutoff.
+// modified before the cutoff. A key that fails to be deleted does not stop the
+// deletion of the others.
 func (b *S3PresignBackend) DeleteUploads(ctx context.Context, before time.Time) (int, error) {
-	var deleted int
+	var (
+		deleted   int
+		deleteErr error
+	)
 	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{
 		Bucket: aws.String(b.bucket),
 		Prefix: aws.String(uploadsPrefix),
@@ -351,12 +260,11 @@ func (b *S3PresignBackend) DeleteUploads(ctx context.Context, before time.Time) 
 			return deleted, errors.Wrap(err, "delete uploads")
 		}
 		deleted += len(stale) - len(out.Errors)
-		if len(out.Errors) > 0 {
-			e := out.Errors[0]
-			return deleted, errors.Newf("delete upload %q: %s", aws.ToString(e.Key), aws.ToString(e.Message))
+		for _, e := range out.Errors {
+			deleteErr = errors.CombineErrors(deleteErr, errors.Newf("delete upload %q: %s", aws.ToString(e.Key), aws.ToString(e.Message)))
 		}
 	}
-	return deleted, nil
+	return deleted, deleteErr
 }
 
 // keyFromURI extracts the object key from a {scheme}{bucket}/{key} URI. The

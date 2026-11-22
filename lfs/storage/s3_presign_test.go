@@ -209,37 +209,13 @@ func TestS3PresignBackend_Copy(t *testing.T) {
 	src := b.UploadURI("upload-id", oid)
 	putObject(t, b, "uploads/upload-id/"+oid, body)
 
-	require.NoError(t, b.Copy(t.Context(), src, b.URI(oid), int64(len(body))))
+	require.NoError(t, b.Copy(t.Context(), src, b.URI(oid)))
 	assert.Equal(t, body, getObject(t, b, oid))
 	_, err := b.Head(t.Context(), src)
 	require.NoError(t, err, "the source is kept")
 
-	err = b.Copy(t.Context(), b.UploadURI("missing", oid), b.URI(sha256Hex("other")), 1)
+	err = b.Copy(t.Context(), b.UploadURI("missing", oid), b.URI(sha256Hex("other")))
 	require.Error(t, err)
-}
-
-func TestCopyPartRanges(t *testing.T) {
-	tests := []struct {
-		name           string
-		size, partSize int64
-		want           []string
-	}{
-		{"remainder in last part", 10, 4, []string{"bytes=0-3", "bytes=4-7", "bytes=8-9"}},
-		{"exact multiple", 8, 4, []string{"bytes=0-3", "bytes=4-7"}},
-		{"smaller than a part", 1, 4, []string{"bytes=0-0"}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, copyPartRanges(tc.size, tc.partSize))
-		})
-	}
-
-	t.Run("just over the CopyObject limit", func(t *testing.T) {
-		ranges := copyPartRanges(maxCopyObjectSize+1, copyPartSize)
-		require.Len(t, ranges, 11)
-		assert.Equal(t, "bytes=0-536870911", ranges[0])
-		assert.Equal(t, "bytes=5368709120-5368709120", ranges[10])
-	})
 }
 
 func TestS3PresignBackend_DeleteUploads(t *testing.T) {

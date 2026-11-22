@@ -54,6 +54,9 @@ type Proxier interface {
 
 // Presigner is implemented by backends that validate object integrity when
 // directly uploading from clients, and reject uploads with mismatched content.
+// The storage service must reject a presigned PUT whose content does not match
+// the signed checksum header, because the server does not read the content:
+// otherwise a client could prove an upload of content it does not have.
 //
 // Each upload goes to its own upload location, so that an object at an upload
 // location proves that the upload happened. The server copies the content to
@@ -73,10 +76,11 @@ type Presigner interface {
 	// Head returns the size of the object. It returns ErrNotFound when no matching
 	// object exists.
 	Head(ctx context.Context, uri string) (size int64, err error)
-	// Copy copies the object of size bytes at srcURI to dstURI within the
-	// storage, replacing any object at dstURI.
-	Copy(ctx context.Context, srcURI, dstURI string, size int64) error
+	// Copy copies the object at srcURI to dstURI within the storage, replacing
+	// any object at dstURI.
+	Copy(ctx context.Context, srcURI, dstURI string) error
 	// DeleteUploads deletes the objects at upload locations that were last
-	// modified before the cutoff, and returns how many it deleted.
+	// modified before the cutoff, and returns how many it deleted. Servers call
+	// it periodically to clean up uploads that were never verified.
 	DeleteUploads(ctx context.Context, before time.Time) (deleted int, err error)
 }

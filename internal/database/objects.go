@@ -83,12 +83,14 @@ WHERE id = @id`,
 }
 
 // InsertPendingObject inserts a row with NULL size/object_uri/verified_at only if
-// no row exists for oid.
+// no row exists for oid. An existing pending row gets a new created_at, so that
+// SweepOrphanObjects does not delete the content of an upload in progress.
 func (d *DB) InsertPendingObject(ctx context.Context, oid string) error {
 	if err := d.db.WithContext(ctx).Exec(`
 INSERT INTO objects (oid, repo_count, created_at)
 VALUES (@oid, 0, now())
-ON CONFLICT (oid) DO NOTHING`,
+ON CONFLICT (oid) DO UPDATE SET created_at = now()
+WHERE objects.verified_at IS NULL`,
 		map[string]any{"oid": oid},
 	).Error; err != nil {
 		return errors.Wrap(err, "insert pending object")
@@ -193,20 +195,24 @@ func verifiedObjectsByOID(rows []Object) map[string]lfs.Object {
 	return out
 }
 
+// DeleteContentFunc deletes the stored content of objects, and returns the
+// objects whose content is deleted.
+type DeleteContentFunc func(objects []Object) (deleted []Object)
+
 // SweepOrphanObjects deletes up to limit pending objects (verified_at IS NULL)
-// whose created_at is older than orphanAge. Selection uses FOR UPDATE SKIP
-// LOCKED so multiple lfsd instances running the janitor concurrently never
-// contend on the same rows.
+// whose created_at is older than orphanAge, after deleteContent deletes their
+// content. Selection uses FOR UPDATE SKIP LOCKED so multiple lfsd instances
+// running the janitor concurrently never contend on the same rows.
 //
-// Returns the deleted rows so the caller can delete the corresponding storage
-// objects. The DB delete and the row lock are held in a single transaction.
-// The storage delete happens after commit, so callers must tolerate a row
-// whose stored object outlives the row by a few milliseconds.
-func (d *DB) SweepOrphanObjects(ctx context.Context, orphanAge time.Duration, limit int) ([]Object, error) {
+// deleteContent runs while the transaction holds the row locks, so an upload
+// that records the same object waits until the content is gone, and then
+// stores the content again. Rows whose content fails to be deleted are kept for
+// the next sweep. It returns the number of deleted rows.
+func (d *DB) SweepOrphanObjects(ctx context.Context, orphanAge time.Duration, limit int, deleteContent DeleteContentFunc) (int, error) {
 	if limit <= 0 {
-		return nil, nil
+		return 0, nil
 	}
-	var deleted []Object
+	var deletedCount int
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rows []Object
 		if err := tx.Raw(`
@@ -224,40 +230,29 @@ FOR UPDATE SKIP LOCKED`,
 		).Scan(&rows).Error; err != nil {
 			return errors.Wrap(err, "select orphan objects")
 		}
-		if len(rows) == 0 {
-			return nil
-		}
-		ids := make([]int64, len(rows))
-		for i, r := range rows {
-			ids[i] = r.ID
-		}
-		if err := tx.Exec(
-			`DELETE FROM objects WHERE id = ANY(@ids)`,
-			map[string]any{"ids": pq.Array(ids)},
-		).Error; err != nil {
-			return errors.Wrap(err, "delete orphan objects")
-		}
-		deleted = rows
-		return nil
+		var err error
+		deletedCount, err = deleteObjectRows(tx, deleteContent(rows))
+		return errors.Wrap(err, "delete orphan objects")
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "sweep orphan objects")
+		return 0, errors.Wrap(err, "sweep orphan objects")
 	}
-	return deleted, nil
+	return deletedCount, nil
 }
 
 // SweepUnreferencedObjects deletes up to limit verified objects whose
-// repo_count has dropped to zero.
+// repo_count has dropped to zero, after deleteContent deletes their content
+// like in SweepOrphanObjects. It returns the number of deleted rows.
 //
 // Selection uses FOR UPDATE SKIP LOCKED. LinkObject's upsert takes the same
 // row lock before touching repo_objects, so a relink that started before our
 // lock will have committed (and bumped repo_count off zero) before we acquire,
 // and a relink that starts after will block on our lock until we commit.
-func (d *DB) SweepUnreferencedObjects(ctx context.Context, limit int) ([]Object, error) {
+func (d *DB) SweepUnreferencedObjects(ctx context.Context, limit int, deleteContent DeleteContentFunc) (int, error) {
 	if limit <= 0 {
-		return nil, nil
+		return 0, nil
 	}
-	var deleted []Object
+	var deletedCount int
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var candidates []Object
 		if err := tx.Raw(`
@@ -274,26 +269,32 @@ FOR UPDATE SKIP LOCKED`,
 		).Scan(&candidates).Error; err != nil {
 			return errors.Wrap(err, "select unreferenced objects")
 		}
-		if len(candidates) == 0 {
-			return nil
-		}
-		ids := make([]int64, len(candidates))
-		for i, c := range candidates {
-			ids[i] = c.ID
-		}
-		if err := tx.Exec(
-			`DELETE FROM objects WHERE id = ANY(@ids)`,
-			map[string]any{"ids": pq.Array(ids)},
-		).Error; err != nil {
-			return errors.Wrap(err, "delete unreferenced objects")
-		}
-		deleted = candidates
-		return nil
+		var err error
+		deletedCount, err = deleteObjectRows(tx, deleteContent(candidates))
+		return errors.Wrap(err, "delete unreferenced objects")
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "sweep unreferenced objects")
+		return 0, errors.Wrap(err, "sweep unreferenced objects")
 	}
-	return deleted, nil
+	return deletedCount, nil
+}
+
+func deleteObjectRows(tx *gorm.DB, objects []Object) (int, error) {
+	if len(objects) == 0 {
+		return 0, nil
+	}
+	ids := make([]int64, len(objects))
+	for i, o := range objects {
+		ids[i] = o.ID
+	}
+	res := tx.Exec(
+		`DELETE FROM objects WHERE id = ANY(@ids)`,
+		map[string]any{"ids": pq.Array(ids)},
+	)
+	if res.Error != nil {
+		return 0, errors.Wrap(res.Error, "delete objects")
+	}
+	return int(res.RowsAffected), nil
 }
 
 // formatPGInterval renders a Go duration as a Postgres interval literal in

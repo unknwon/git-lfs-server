@@ -1,8 +1,10 @@
 package lfs
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"io"
 	"log/slog"
@@ -116,12 +118,30 @@ func newFilesystemBackend(t *testing.T, name, scheme string) *storage.Filesystem
 }
 
 // newS3PresignBackend returns a backend on a fake S3, and a function that lists
-// the keys in its bucket.
+// the keys in its bucket. Like S3 and Cloudflare R2, and unlike gofakes3 alone,
+// the fake rejects a PUT whose content does not match its
+// x-amz-checksum-sha256 header.
 func newS3PresignBackend(t *testing.T) (*storage.S3PresignBackend, func() []string) {
 	t.Helper()
 	mem := s3mem.New()
 	require.NoError(t, mem.CreateBucket("lfs-objects"))
-	srv := httptest.NewServer(gofakes3.New(mem).Server())
+	fake := gofakes3.New(mem).Server()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if checksum := r.Header.Get("x-amz-checksum-sha256"); r.Method == http.MethodPut && checksum != "" {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sum := sha256.Sum256(body)
+			if base64.StdEncoding.EncodeToString(sum[:]) != checksum {
+				http.Error(w, "BadDigest", http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		fake.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	b, err := storage.NewS3PresignBackend("s3", "s3://", "lfs-objects", "test", "test", srv.URL)
 	require.NoError(t, err)
@@ -376,9 +396,11 @@ func TestService_Presign(t *testing.T) {
 		require.NotNil(t, result.Redirect)
 		return uploadID, result.Redirect
 	}
-	sendContent := func(t *testing.T, redirect *Redirect) {
+	// sendBody sends body to the presigned URL like a client, and returns the
+	// status code.
+	sendBody := func(t *testing.T, redirect *Redirect, body string) int {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, redirect.URL, strings.NewReader(content))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, redirect.URL, strings.NewReader(body))
 		require.NoError(t, err)
 		for k, v := range redirect.Header {
 			req.Header.Set(k, v)
@@ -387,7 +409,11 @@ func TestService_Presign(t *testing.T) {
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
-		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return resp.StatusCode
+	}
+	sendContent := func(t *testing.T, redirect *Redirect) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, sendBody(t, redirect, content))
 	}
 	upload := func(t *testing.T, s *Service, repo string) {
 		t.Helper()
@@ -421,6 +447,10 @@ func TestService_Presign(t *testing.T) {
 		require.NoError(t, s.Verify(ctx, discardLogger, "repo1", uploadID, verifyReq))
 		requireDownload(t, s, "repo1")
 		assert.Equal(t, []string{oid}, listKeys(), "the upload is moved to the object location")
+
+		// A client retries a verification whose response it did not receive.
+		require.NoError(t, s.Verify(ctx, discardLogger, "repo1", uploadID, verifyReq))
+		requireLFSError(t, s.Verify(ctx, discardLogger, "repo1", uploadID, VerifyRequest{OID: oid, Size: size + 1}), http.StatusUnprocessableEntity)
 	})
 
 	t.Run("another repository must upload a stored object", func(t *testing.T) {
@@ -433,7 +463,9 @@ func TestService_Presign(t *testing.T) {
 		// The OID and size are public in pointer files, and an upload ID is free
 		// to get, so none of them link the object without the content.
 		unusedUploadID, _ := startUpload(t, s, "repo2")
-		for _, uploadID := range []string{unusedUploadID, uploadID} {
+		forgedUploadID, redirect := startUpload(t, s, "repo2")
+		assert.Equal(t, http.StatusBadRequest, sendBody(t, redirect, strings.Repeat("x", int(size))), "the storage rejects other content")
+		for _, uploadID := range []string{unusedUploadID, forgedUploadID, uploadID} {
 			requireLFSError(t, s.Verify(ctx, discardLogger, "repo2", uploadID, verifyReq), http.StatusUnprocessableEntity)
 		}
 		_, err := s.Download(ctx, "repo2", oid)

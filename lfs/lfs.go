@@ -17,7 +17,8 @@
 // object is already stored for another repository. Storage keeps one copy of
 // each object, shared by the repositories it is linked to. A presigned upload
 // goes to its own upload location, and verification copies it to the location
-// of the object.
+// of the object. Servers call storage.Presigner.DeleteUploads periodically to
+// delete uploads that were never verified, e.g., those older than a day.
 //
 // [Service.Serve] handles the HTTP requests of the batch, upload, download,
 // and verify endpoints. The caller routes the requests, authenticates them,

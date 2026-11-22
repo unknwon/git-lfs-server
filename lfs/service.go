@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
@@ -345,6 +346,10 @@ func (s *Service) verifyProxy(ctx context.Context, repo string, req VerifyReques
 	return nil
 }
 
+// verifyPresignTimeout bounds the work of a presigned verification once its
+// upload is found, which continues after the client disconnects.
+const verifyPresignTimeout = 10 * time.Minute
+
 func (s *Service) verifyPresign(ctx context.Context, logger *slog.Logger, backend storage.Presigner, repo, uploadID string, req VerifyRequest) error {
 	if err := validateUploadID(uploadID); err != nil {
 		return err
@@ -353,7 +358,7 @@ func (s *Service) verifyPresign(ctx context.Context, logger *slog.Logger, backen
 	uploadSize, err := backend.Head(ctx, uploadURI)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
-			return &Error{Code: http.StatusUnprocessableEntity, Message: "object does not exist in storage"}
+			return s.verifyLinked(ctx, repo, req)
 		}
 		return errors.Wrap(err, "head upload")
 	}
@@ -363,6 +368,12 @@ func (s *Service) verifyPresign(ctx context.Context, logger *slog.Logger, backen
 	if uploadSize != req.Size {
 		return &Error{Code: http.StatusUnprocessableEntity, Message: "size mismatch"}
 	}
+
+	// The Git LFS client gives up on a verify request that is idle for 30
+	// seconds by default, which a copy of a large object can exceed. Finish the
+	// work anyway, so that the retried request finds the object linked.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verifyPresignTimeout)
+	defer cancel()
 
 	// Record the object before its content reaches the canonical location, so
 	// that the content is cleaned up if verification fails from here on.
@@ -374,7 +385,7 @@ func (s *Service) verifyPresign(ctx context.Context, logger *slog.Logger, backen
 		if !errors.Is(err, storage.ErrNotFound) {
 			return errors.Wrap(err, "head object")
 		}
-		if err = backend.Copy(ctx, uploadURI, uri, req.Size); err != nil {
+		if err = backend.Copy(ctx, uploadURI, uri); err != nil {
 			return errors.Wrap(err, "copy upload to object")
 		}
 	}
@@ -390,6 +401,21 @@ func (s *Service) verifyPresign(ctx context.Context, logger *slog.Logger, backen
 	}
 	if err := backend.Delete(ctx, uploadURI); err != nil {
 		logger.ErrorContext(ctx, "Failed to delete upload", "uri", uploadURI, "error", err)
+	}
+	return nil
+}
+
+// verifyLinked answers a verification whose upload location is empty. A
+// verification deletes the upload once the object is linked, so the client
+// retrying a verification whose response it did not receive finds the object
+// linked to repo.
+func (s *Service) verifyLinked(ctx context.Context, repo string, req VerifyRequest) error {
+	objects, err := s.Store.GetRepoObjects(ctx, repo, []string{req.OID})
+	if err != nil {
+		return errors.Wrap(err, "look up object")
+	}
+	if object, ok := objects[req.OID]; !ok || object.Size != req.Size {
+		return &Error{Code: http.StatusUnprocessableEntity, Message: "object does not exist in storage"}
 	}
 	return nil
 }
